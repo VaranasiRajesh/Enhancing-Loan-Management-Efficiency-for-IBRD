@@ -1,0 +1,154 @@
+# =============================================================================
+# IBRD Loan Management Pipeline — Central Configuration
+# =============================================================================
+# This YAML file contains all environment-specific settings for the pipeline.
+# Sensitive values (passwords, keys) should be injected via environment
+# variables or a secrets manager (Azure Key Vault / AWS Secrets Manager).
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Pipeline Metadata
+# ---------------------------------------------------------------------------
+pipeline:
+  name: "IBRD_Loan_Management_Pipeline"
+  version: "1.0.0"
+  environment: "development"          # development | staging | production
+  log_level: "INFO"                   # DEBUG | INFO | WARN | ERROR
+
+# ---------------------------------------------------------------------------
+# Spark Configuration
+# ---------------------------------------------------------------------------
+spark:
+  app_name: "IBRD_Loan_Pipeline"
+  master: "local[*]"                  # Override with yarn/mesos in production
+  config:
+    spark.sql.shuffle.partitions: 200
+    spark.sql.adaptive.enabled: true
+    spark.sql.adaptive.coalescePartitions.enabled: true
+    spark.serializer: "org.apache.spark.serializer.KryoSerializer"
+    spark.sql.parquet.compression.codec: "snappy"
+    spark.sql.sources.partitionOverwriteMode: "dynamic"
+    spark.streaming.stopGracefullyOnShutdown: true
+
+# ---------------------------------------------------------------------------
+# Data Layer Paths (Medallion Architecture)
+# ---------------------------------------------------------------------------
+data_layers:
+  # Azure Data Lake Storage Gen2 paths
+  adls:
+    storage_account: "ibrdloansdatalake"
+    container: "ibrd-loans"
+    raw: "abfss://ibrd-loans@ibrdloansdatalake.dfs.core.windows.net/raw"
+    staging: "abfss://ibrd-loans@ibrdloansdatalake.dfs.core.windows.net/staging"
+    curated: "abfss://ibrd-loans@ibrdloansdatalake.dfs.core.windows.net/curated"
+  # AWS S3 paths (alternative storage)
+  s3:
+    bucket: "ibrd-loans-bucket"
+    raw: "s3a://ibrd-loans-bucket/raw"
+    staging: "s3a://ibrd-loans-bucket/staging"
+    curated: "s3a://ibrd-loans-bucket/curated"
+  # Local filesystem paths (for development/testing)
+  local:
+    raw: "./data/raw"
+    staging: "./data/staging"
+    curated: "./data/curated"
+
+# ---------------------------------------------------------------------------
+# Data Sources
+# ---------------------------------------------------------------------------
+sources:
+  # World Bank Open Data API for IBRD Statement of Loans
+  world_bank_api:
+    base_url: "https://finances.worldbank.org/resource/zucq-nrc3.json"
+    csv_url: "https://finances.worldbank.org/resource/zucq-nrc3.csv"
+    format: "json"                    # json | csv
+    batch_size: 50000                 # Records per API call ($limit)
+    max_records: 1000000              # Safety cap for full extraction
+    timeout_seconds: 300
+    retry_attempts: 3
+    retry_delay_seconds: 10
+
+  # GitHub streaming source for real-time loan data
+  github_stream:
+    repo_url: "https://github.com/akgeoinsys/finance-ibrd"
+    raw_content_base: "https://raw.githubusercontent.com/akgeoinsys/finance-ibrd/main"
+    format: "json"
+    poll_interval_seconds: 60
+    checkpoint_location: "./checkpoints/github_stream"
+
+# ---------------------------------------------------------------------------
+# Database Connections
+# ---------------------------------------------------------------------------
+connections:
+  # Azure SQL Database
+  azure_sql:
+    driver: "com.microsoft.sqlserver.jdbc.SQLServerDriver"
+    host: "${AZURE_SQL_HOST}"
+    port: 1433
+    database: "IBRDLoansDB"
+    username: "${AZURE_SQL_USER}"
+    password: "${AZURE_SQL_PASSWORD}"
+    url_template: "jdbc:sqlserver://{host}:{port};databaseName={database};encrypt=true;trustServerCertificate=false"
+    connection_properties:
+      fetchsize: "10000"
+      batchsize: "5000"
+
+  # Snowflake Data Warehouse
+  snowflake:
+    account: "${SNOWFLAKE_ACCOUNT}"
+    user: "${SNOWFLAKE_USER}"
+    password: "${SNOWFLAKE_PASSWORD}"
+    warehouse: "IBRD_WH"
+    database: "IBRD_LOANS_DB"
+    schema: "PUBLIC"
+    role: "DATA_ENGINEER"
+    url_template: "https://{account}.snowflakecomputing.com"
+
+  # Hive Metastore (Databricks / On-Prem)
+  hive:
+    metastore_uri: "thrift://hive-metastore:9083"
+    database: "ibrd_loans"
+    warehouse_dir: "/user/hive/warehouse"
+
+# ---------------------------------------------------------------------------
+# Partitioning & Optimization
+# ---------------------------------------------------------------------------
+optimization:
+  partitioning:
+    columns: ["country_code", "loan_status", "fiscal_year"]
+    num_partitions: 200
+  bucketing:
+    columns: ["loan_number"]
+    num_buckets: 64
+  compression:
+    codec: "snappy"                   # snappy | gzip | zstd | lz4
+    format: "parquet"                 # parquet | delta | orc
+
+# ---------------------------------------------------------------------------
+# Streaming Configuration
+# ---------------------------------------------------------------------------
+streaming:
+  trigger_interval: "30 seconds"      # Processing interval
+  output_mode: "append"               # append | complete | update
+  watermark_delay: "10 minutes"       # Late data tolerance
+  checkpoint_base: "./checkpoints"
+
+# ---------------------------------------------------------------------------
+# Data Quality Thresholds
+# ---------------------------------------------------------------------------
+data_quality:
+  max_null_percentage: 0.30           # Flag columns with > 30% nulls
+  dedup_columns: ["loan_number", "end_of_period"]
+  critical_columns:                   # Must not be null
+    - "loan_number"
+    - "country"
+    - "original_principal_amount"
+    - "loan_status"
+  date_columns:                       # For date parsing
+    - "board_approval_date"
+    - "effective_date_most_recent"
+    - "closed_date_most_recent"
+    - "first_repayment_date"
+    - "last_repayment_date"
+    - "agreement_signing_date"
+    - "end_of_period"

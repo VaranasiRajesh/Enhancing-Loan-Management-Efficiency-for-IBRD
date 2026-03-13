@@ -1,0 +1,475 @@
+{
+    "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+    "contentVersion": "1.0.0.0",
+    "metadata": {
+        "description": "ARM Template for Azure Data Factory pipeline that triggers when data is written to ADLS Gen2, moves it through the Medallion Architecture, and loads into Azure SQL / Snowflake.",
+        "author": "IBRD Loan Pipeline — Lead Big Data Engineer",
+        "version": "1.0.0"
+    },
+    "parameters": {
+        "factoryName": {
+            "type": "string",
+            "defaultValue": "ibrd-loan-data-factory",
+            "metadata": { "description": "Name of the Azure Data Factory instance." }
+        },
+        "storageAccountName": {
+            "type": "string",
+            "defaultValue": "ibrdloansdatalake",
+            "metadata": { "description": "ADLS Gen2 storage account name." }
+        },
+        "storageAccountKey": {
+            "type": "securestring",
+            "metadata": { "description": "ADLS Gen2 storage account key (from Key Vault)." }
+        },
+        "azureSqlServerName": {
+            "type": "string",
+            "defaultValue": "ibrd-sql-server",
+            "metadata": { "description": "Azure SQL Server name." }
+        },
+        "azureSqlDatabaseName": {
+            "type": "string",
+            "defaultValue": "IBRDLoansDB",
+            "metadata": { "description": "Azure SQL Database name." }
+        },
+        "azureSqlAdminLogin": {
+            "type": "string",
+            "metadata": { "description": "Azure SQL admin username." }
+        },
+        "azureSqlAdminPassword": {
+            "type": "securestring",
+            "metadata": { "description": "Azure SQL admin password (from Key Vault)." }
+        },
+        "snowflakeAccount": {
+            "type": "string",
+            "defaultValue": "",
+            "metadata": { "description": "Snowflake account identifier." }
+        },
+        "snowflakeUser": {
+            "type": "string",
+            "defaultValue": "",
+            "metadata": { "description": "Snowflake username." }
+        },
+        "snowflakePassword": {
+            "type": "securestring",
+            "defaultValue": "",
+            "metadata": { "description": "Snowflake password (from Key Vault)." }
+        },
+        "databricksWorkspaceUrl": {
+            "type": "string",
+            "defaultValue": "",
+            "metadata": { "description": "Databricks workspace URL." }
+        },
+        "databricksAccessToken": {
+            "type": "securestring",
+            "defaultValue": "",
+            "metadata": { "description": "Databricks personal access token." }
+        }
+    },
+    "variables": {
+        "factoryId": "[concat('Microsoft.DataFactory/factories/', parameters('factoryName'))]",
+        "adlsConnectionString": "[concat('DefaultEndpointsProtocol=https;AccountName=', parameters('storageAccountName'), ';AccountKey=', parameters('storageAccountKey'), ';EndpointSuffix=core.windows.net')]",
+        "azureSqlConnectionString": "[concat('Server=tcp:', parameters('azureSqlServerName'), '.database.windows.net,1433;Database=', parameters('azureSqlDatabaseName'), ';User ID=', parameters('azureSqlAdminLogin'), ';Password=', parameters('azureSqlAdminPassword'), ';Encrypt=true;Connection Timeout=30;')]"
+    },
+    "resources": [
+        {
+            "name": "[parameters('factoryName')]",
+            "type": "Microsoft.DataFactory/factories",
+            "apiVersion": "2018-06-01",
+            "location": "[resourceGroup().location]",
+            "identity": {
+                "type": "SystemAssigned"
+            },
+            "properties": {}
+        },
+        {
+            "name": "[concat(parameters('factoryName'), '/LS_ADLS_IBRDLoans')]",
+            "type": "Microsoft.DataFactory/factories/linkedServices",
+            "apiVersion": "2018-06-01",
+            "dependsOn": ["[variables('factoryId')]"],
+            "properties": {
+                "type": "AzureBlobFS",
+                "description": "Linked Service to ADLS Gen2 — IBRD Loans Data Lake",
+                "typeProperties": {
+                    "url": "[concat('https://', parameters('storageAccountName'), '.dfs.core.windows.net')]",
+                    "accountKey": {
+                        "type": "SecureString",
+                        "value": "[parameters('storageAccountKey')]"
+                    }
+                }
+            }
+        },
+        {
+            "name": "[concat(parameters('factoryName'), '/LS_AzureSQL_IBRDLoans')]",
+            "type": "Microsoft.DataFactory/factories/linkedServices",
+            "apiVersion": "2018-06-01",
+            "dependsOn": ["[variables('factoryId')]"],
+            "properties": {
+                "type": "AzureSqlDatabase",
+                "description": "Linked Service to Azure SQL — IBRD Loans Database",
+                "typeProperties": {
+                    "connectionString": "[variables('azureSqlConnectionString')]"
+                }
+            }
+        },
+        {
+            "name": "[concat(parameters('factoryName'), '/LS_Databricks_IBRDPipeline')]",
+            "type": "Microsoft.DataFactory/factories/linkedServices",
+            "apiVersion": "2018-06-01",
+            "dependsOn": ["[variables('factoryId')]"],
+            "properties": {
+                "type": "AzureDatabricks",
+                "description": "Linked Service to Databricks for PySpark ETL jobs",
+                "typeProperties": {
+                    "domain": "[parameters('databricksWorkspaceUrl')]",
+                    "accessToken": {
+                        "type": "SecureString",
+                        "value": "[parameters('databricksAccessToken')]"
+                    },
+                    "existingClusterId": "",
+                    "newClusterVersion": "13.3.x-scala2.12",
+                    "newClusterNumOfWorker": "2",
+                    "newClusterSparkConf": {
+                        "spark.sql.shuffle.partitions": "200",
+                        "spark.sql.adaptive.enabled": "true"
+                    }
+                }
+            }
+        },
+        {
+            "name": "[concat(parameters('factoryName'), '/DS_ADLS_Raw')]",
+            "type": "Microsoft.DataFactory/factories/datasets",
+            "apiVersion": "2018-06-01",
+            "dependsOn": [
+                "[concat(variables('factoryId'), '/linkedServices/LS_ADLS_IBRDLoans')]"
+            ],
+            "properties": {
+                "linkedServiceName": {
+                    "referenceName": "LS_ADLS_IBRDLoans",
+                    "type": "LinkedServiceReference"
+                },
+                "type": "Parquet",
+                "description": "RAW layer Parquet data in ADLS Gen2",
+                "typeProperties": {
+                    "location": {
+                        "type": "AzureBlobFSLocation",
+                        "fileSystem": "ibrd-loans",
+                        "folderPath": "raw/world_bank_loans"
+                    },
+                    "compressionCodec": "snappy"
+                }
+            }
+        },
+        {
+            "name": "[concat(parameters('factoryName'), '/DS_ADLS_Curated')]",
+            "type": "Microsoft.DataFactory/factories/datasets",
+            "apiVersion": "2018-06-01",
+            "dependsOn": [
+                "[concat(variables('factoryId'), '/linkedServices/LS_ADLS_IBRDLoans')]"
+            ],
+            "properties": {
+                "linkedServiceName": {
+                    "referenceName": "LS_ADLS_IBRDLoans",
+                    "type": "LinkedServiceReference"
+                },
+                "type": "Parquet",
+                "description": "CURATED layer Parquet data in ADLS Gen2",
+                "typeProperties": {
+                    "location": {
+                        "type": "AzureBlobFSLocation",
+                        "fileSystem": "ibrd-loans",
+                        "folderPath": "curated/ibrd_loans_curated"
+                    },
+                    "compressionCodec": "snappy"
+                }
+            }
+        },
+        {
+            "name": "[concat(parameters('factoryName'), '/DS_AzureSQL_CuratedLoans')]",
+            "type": "Microsoft.DataFactory/factories/datasets",
+            "apiVersion": "2018-06-01",
+            "dependsOn": [
+                "[concat(variables('factoryId'), '/linkedServices/LS_AzureSQL_IBRDLoans')]"
+            ],
+            "properties": {
+                "linkedServiceName": {
+                    "referenceName": "LS_AzureSQL_IBRDLoans",
+                    "type": "LinkedServiceReference"
+                },
+                "type": "AzureSqlTable",
+                "description": "Azure SQL table for curated IBRD loan data",
+                "typeProperties": {
+                    "tableName": "dbo.ibrd_loans_curated"
+                }
+            }
+        },
+        {
+            "name": "[concat(parameters('factoryName'), '/TR_ADLS_BlobCreated')]",
+            "type": "Microsoft.DataFactory/factories/triggers",
+            "apiVersion": "2018-06-01",
+            "dependsOn": [
+                "[concat(variables('factoryId'), '/pipelines/PL_IBRD_Main_ETL')]"
+            ],
+            "properties": {
+                "type": "BlobEventsTrigger",
+                "description": "Fires when new Parquet files land in the RAW layer of ADLS Gen2",
+                "typeProperties": {
+                    "blobPathBeginsWith": "/ibrd-loans/blobs/raw/",
+                    "blobPathEndsWith": ".parquet",
+                    "ignoreEmptyBlobs": true,
+                    "scope": "[resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName'))]",
+                    "events": ["Microsoft.Storage.BlobCreated"]
+                },
+                "pipelines": [
+                    {
+                        "pipelineReference": {
+                            "referenceName": "PL_IBRD_Main_ETL",
+                            "type": "PipelineReference"
+                        },
+                        "parameters": {
+                            "triggerFileName": "@trigger().outputs.body.fileName",
+                            "triggerFolderPath": "@trigger().outputs.body.folderPath"
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "name": "[concat(parameters('factoryName'), '/PL_IBRD_Main_ETL')]",
+            "type": "Microsoft.DataFactory/factories/pipelines",
+            "apiVersion": "2018-06-01",
+            "dependsOn": [
+                "[variables('factoryId')]",
+                "[concat(variables('factoryId'), '/linkedServices/LS_ADLS_IBRDLoans')]",
+                "[concat(variables('factoryId'), '/linkedServices/LS_AzureSQL_IBRDLoans')]",
+                "[concat(variables('factoryId'), '/linkedServices/LS_Databricks_IBRDPipeline')]",
+                "[concat(variables('factoryId'), '/datasets/DS_ADLS_Raw')]",
+                "[concat(variables('factoryId'), '/datasets/DS_ADLS_Curated')]",
+                "[concat(variables('factoryId'), '/datasets/DS_AzureSQL_CuratedLoans')]"
+            ],
+            "properties": {
+                "description": "Main ETL pipeline: Triggered by new data in ADLS RAW → Databricks (Transform) → Azure SQL / Snowflake",
+                "parameters": {
+                    "triggerFileName": { "type": "string", "defaultValue": "" },
+                    "triggerFolderPath": { "type": "string", "defaultValue": "raw/" }
+                },
+                "activities": [
+                    {
+                        "name": "ACT_Validate_Raw_Data",
+                        "type": "Validation",
+                        "description": "Validate that new raw files exist in ADLS before processing.",
+                        "dependsOn": [],
+                        "policy": {
+                            "timeout": "0.00:10:00",
+                            "retry": 2,
+                            "retryIntervalInSeconds": 30
+                        },
+                        "typeProperties": {
+                            "dataset": {
+                                "referenceName": "DS_ADLS_Raw",
+                                "type": "DatasetReference"
+                            },
+                            "timeout": "0.00:10:00",
+                            "sleep": 10,
+                            "minimumSize": 1024
+                        }
+                    },
+                    {
+                        "name": "ACT_Run_RAW_to_STG",
+                        "type": "DatabricksNotebook",
+                        "description": "Run PySpark RAW → STG transformation on Databricks.",
+                        "dependsOn": [
+                            {
+                                "activity": "ACT_Validate_Raw_Data",
+                                "dependencyConditions": ["Succeeded"]
+                            }
+                        ],
+                        "policy": {
+                            "timeout": "0.01:00:00",
+                            "retry": 1,
+                            "retryIntervalInSeconds": 60
+                        },
+                        "linkedServiceName": {
+                            "referenceName": "LS_Databricks_IBRDPipeline",
+                            "type": "LinkedServiceReference"
+                        },
+                        "typeProperties": {
+                            "notebookPath": "/ibrd_loan_pipeline/transformation/raw_to_stg",
+                            "baseParameters": {
+                                "raw_path": "abfss://ibrd-loans@ibrdloansdatalake.dfs.core.windows.net/raw",
+                                "stg_path": "abfss://ibrd-loans@ibrdloansdatalake.dfs.core.windows.net/staging",
+                                "quarantine_path": "abfss://ibrd-loans@ibrdloansdatalake.dfs.core.windows.net/quarantine"
+                            }
+                        }
+                    },
+                    {
+                        "name": "ACT_Run_STG_to_Curated",
+                        "type": "DatabricksNotebook",
+                        "description": "Run PySpark STG → CURATED transformation on Databricks.",
+                        "dependsOn": [
+                            {
+                                "activity": "ACT_Run_RAW_to_STG",
+                                "dependencyConditions": ["Succeeded"]
+                            }
+                        ],
+                        "policy": {
+                            "timeout": "0.01:00:00",
+                            "retry": 1,
+                            "retryIntervalInSeconds": 60
+                        },
+                        "linkedServiceName": {
+                            "referenceName": "LS_Databricks_IBRDPipeline",
+                            "type": "LinkedServiceReference"
+                        },
+                        "typeProperties": {
+                            "notebookPath": "/ibrd_loan_pipeline/transformation/stg_to_curated",
+                            "baseParameters": {
+                                "stg_path": "abfss://ibrd-loans@ibrdloansdatalake.dfs.core.windows.net/staging",
+                                "curated_path": "abfss://ibrd-loans@ibrdloansdatalake.dfs.core.windows.net/curated"
+                            }
+                        }
+                    },
+                    {
+                        "name": "ACT_Copy_Curated_to_AzureSQL",
+                        "type": "Copy",
+                        "description": "Copy curated Parquet data from ADLS to Azure SQL Database.",
+                        "dependsOn": [
+                            {
+                                "activity": "ACT_Run_STG_to_Curated",
+                                "dependencyConditions": ["Succeeded"]
+                            }
+                        ],
+                        "policy": {
+                            "timeout": "0.01:00:00",
+                            "retry": 2,
+                            "retryIntervalInSeconds": 30
+                        },
+                        "typeProperties": {
+                            "source": {
+                                "type": "ParquetSource",
+                                "storeSettings": {
+                                    "type": "AzureBlobFSReadSettings",
+                                    "recursive": true,
+                                    "wildcardFolderPath": "curated/ibrd_loans_curated",
+                                    "wildcardFileName": "*.parquet"
+                                }
+                            },
+                            "sink": {
+                                "type": "AzureSqlSink",
+                                "preCopyScript": "TRUNCATE TABLE dbo.ibrd_loans_curated",
+                                "writeBatchSize": 10000,
+                                "writeBatchTimeout": "00:30:00",
+                                "sqlWriterStoredProcedureName": null,
+                                "tableOption": "autoCreate"
+                            },
+                            "enableStaging": false,
+                            "parallelCopies": 4
+                        },
+                        "inputs": [
+                            {
+                                "referenceName": "DS_ADLS_Curated",
+                                "type": "DatasetReference"
+                            }
+                        ],
+                        "outputs": [
+                            {
+                                "referenceName": "DS_AzureSQL_CuratedLoans",
+                                "type": "DatasetReference"
+                            }
+                        ]
+                    },
+                    {
+                        "name": "ACT_Run_Business_Queries",
+                        "type": "DatabricksNotebook",
+                        "description": "Execute business analytics queries on the curated data.",
+                        "dependsOn": [
+                            {
+                                "activity": "ACT_Copy_Curated_to_AzureSQL",
+                                "dependencyConditions": ["Succeeded"]
+                            }
+                        ],
+                        "policy": {
+                            "timeout": "0.00:30:00",
+                            "retry": 1,
+                            "retryIntervalInSeconds": 30
+                        },
+                        "linkedServiceName": {
+                            "referenceName": "LS_Databricks_IBRDPipeline",
+                            "type": "LinkedServiceReference"
+                        },
+                        "typeProperties": {
+                            "notebookPath": "/ibrd_loan_pipeline/analytics/business_queries",
+                            "baseParameters": {
+                                "curated_path": "abfss://ibrd-loans@ibrdloansdatalake.dfs.core.windows.net/curated",
+                                "output_path": "abfss://ibrd-loans@ibrdloansdatalake.dfs.core.windows.net/analytics"
+                            }
+                        }
+                    },
+                    {
+                        "name": "ACT_Send_Success_Notification",
+                        "type": "WebActivity",
+                        "description": "Send success notification via webhook (Teams / Slack / Email).",
+                        "dependsOn": [
+                            {
+                                "activity": "ACT_Run_Business_Queries",
+                                "dependencyConditions": ["Succeeded"]
+                            }
+                        ],
+                        "policy": {
+                            "timeout": "0.00:05:00",
+                            "retry": 1
+                        },
+                        "typeProperties": {
+                            "url": "https://hooks.slack.com/services/YOUR/WEBHOOK/URL",
+                            "method": "POST",
+                            "headers": { "Content-Type": "application/json" },
+                            "body": {
+                                "text": "✅ IBRD Loan Pipeline — ETL Complete. Curated data loaded to Azure SQL and analytics results generated."
+                            }
+                        }
+                    },
+                    {
+                        "name": "ACT_Send_Failure_Notification",
+                        "type": "WebActivity",
+                        "description": "Send failure notification if any upstream activity fails.",
+                        "dependsOn": [
+                            {
+                                "activity": "ACT_Run_RAW_to_STG",
+                                "dependencyConditions": ["Failed"]
+                            },
+                            {
+                                "activity": "ACT_Run_STG_to_Curated",
+                                "dependencyConditions": ["Failed"]
+                            },
+                            {
+                                "activity": "ACT_Copy_Curated_to_AzureSQL",
+                                "dependencyConditions": ["Failed"]
+                            }
+                        ],
+                        "policy": {
+                            "timeout": "0.00:05:00",
+                            "retry": 1
+                        },
+                        "typeProperties": {
+                            "url": "https://hooks.slack.com/services/YOUR/WEBHOOK/URL",
+                            "method": "POST",
+                            "headers": { "Content-Type": "application/json" },
+                            "body": {
+                                "text": "❌ IBRD Loan Pipeline — ETL FAILED. Check ADF monitoring for details."
+                            }
+                        }
+                    }
+                ]
+            }
+        }
+    ],
+    "outputs": {
+        "factoryId": {
+            "type": "string",
+            "value": "[resourceId('Microsoft.DataFactory/factories', parameters('factoryName'))]"
+        },
+        "pipelineName": {
+            "type": "string",
+            "value": "PL_IBRD_Main_ETL"
+        }
+    }
+}
